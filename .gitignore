@@ -1,0 +1,34 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Telemetry logs and caches (exclude runtime generated logs, browser profile, and large TTS audio cache)
+logs/tts_cache/
+logs/cockpit_window_profile/
+logs/state/
+logs/car_profiles/
+logs/*.csv
+logs/*.meta.json
+logs/*.log
+logs/diagnostics_*.json
+logs/coach_focus.json
+logs/live_ai_prefs.json
+*.lnk
+
+# Keep authoritative track models and test golden laps
+!logs/track_models/
+!logs/atlanta_motorsports_park_lap3_20261005_202350.csv
+!logs/atlanta_motorsports_park_lap0_20261005_213553_partial.csv
+
+# Environment & IDE
+.env
+.env.*
+.venv/
+venv/
+ENV/
+.idea/
+.vscode/
+*.swp
+*.bak

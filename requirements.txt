@@ -1,0 +1,17 @@
+# AI Race Coach - Dependencies
+# Supported Python versions: 3.10, 3.11, 3.12, 3.13 (Windows 64-bit)
+
+# High-fidelity Natural Neural Text-to-Speech (Microsoft Edge Neural)
+edge-tts>=7.3.1
+
+# Local HTTP + WebSocket server for the HD Carbon-Fiber Pro Cockpit & tablet view
+aiohttp>=3.9.0
+
+# Hands-Free Teacher-Student Live Voice Instructor (Gemini 3.8 Live + local audio I/O)
+google-genai>=2.3.0
+sounddevice>=0.4.6
+numpy>=1.24.0
+
+# Note: All core telemetry processing, Assetto Corsa Shared Memory reading,
+# and high-performance multithreading use standard library modules (mmap, ctypes,
+# threading, queue, dataclasses, json, math, tkinter). No heavyweight C++ compilation required.
