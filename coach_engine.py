@@ -249,6 +249,31 @@ class CarProfile:
                 if self.lat_g_bins[i] > 1.38:
                     self.lat_g_bins[i] = 1.38
                     changed = True
+        else:
+            is_open = bool(self.car_spec.get('is_open_wheeler', False))
+            is_race = bool(self.car_spec.get('is_racing_car', self.car_spec.get('is_racing', False)))
+            if is_open:
+                lat_floors = (1.65, 2.15, 2.75, 3.35)
+                brk_floors = (15.0, 20.0, 26.0, 32.0)
+                for i in range(4):
+                    if self.lat_g_bins[i] < lat_floors[i]:
+                        self.lat_g_bins[i] = lat_floors[i]
+                        changed = True
+                    if self.brake_decel_bins[i] < brk_floors[i]:
+                        self.brake_decel_bins[i] = brk_floors[i]
+                        changed = True
+            if is_open or is_race:
+                # Aero downforce scales with v^2: lateral grip and braking decel must not drop at higher speeds
+                for i in range(1, 4):
+                    if self.lat_g_bins[i] < self.lat_g_bins[i - 1]:
+                        self.lat_g_bins[i] = self.lat_g_bins[i - 1]
+                        changed = True
+                    if self.brake_decel_bins[i] < self.brake_decel_bins[i - 1]:
+                        self.brake_decel_bins[i] = self.brake_decel_bins[i - 1]
+                        changed = True
+        if self.car_spec.get('abs_modes') is not None and int(self.car_spec['abs_modes']) == 0 and self.has_abs:
+            self.has_abs = False
+            changed = True
         if changed:
             self._dirty_updates += 1
         self._refit_aero_and_peak()
@@ -349,7 +374,8 @@ class CarProfile:
             return False
 
         abs_act = float(getattr(t, 'abs', getattr(t, 'abs_active', 0.0)) or 0.0)
-        if abs_act > 0.05:
+        spec_abs_modes = self.car_spec.get('abs_modes')
+        if abs_act > 0.35 and (spec_abs_modes is None or int(spec_abs_modes) > 0):
             self.has_abs = True
 
         med_lat = self._median3(self._lat_buf, abs(latg_raw))
@@ -382,36 +408,58 @@ class CarProfile:
         lat_max_cap = 1.38 if self._is_road_car() else 6.50
         banked_oval_cruise = (abs(steer_val) < min(10.0, 3.5 * steer_scale) and speed > 180.0)
 
-        # Calibrate lateral grip bin (symmetric up/down when cornering near slip/steer demand; skip banked-oval straight/sweep)
+        # Calibrate lateral grip bin (fast upward learning; gentle downward decay only on genuine off-throttle front scrub)
+        is_open_car = bool(self.car_spec.get('is_open_wheeler', False))
+        is_race_car = bool(self.car_spec.get('is_racing_car', self.car_spec.get('is_racing', False)))
+        lat_floor_i = (1.65, 2.15, 2.75, 3.35)[idx] if is_open_car else 0.50
         if med_lat > 0.35 and slip_max < 2.2 and not banked_oval_cruise:
             cur_g = self.lat_g_bins[idx]
             c_n = self.lat_g_counts[idx]
             if med_lat > cur_g:
                 alpha = 0.45 if c_n < 3 else 0.25
-                self.lat_g_bins[idx] = clamp(cur_g * (1.0 - alpha) + med_lat * alpha, 0.50, lat_max_cap)
+                self.lat_g_bins[idx] = clamp(cur_g * (1.0 - alpha) + med_lat * alpha, lat_floor_i, lat_max_cap)
                 self.lat_g_counts[idx] = c_n + 1
                 changed = True
-            elif slip_max >= 0.38 and med_lat > 0.45:
-                alpha = 0.08 if c_n < 5 else 0.05
-                self.lat_g_bins[idx] = clamp(cur_g * (1.0 - alpha) + med_lat * alpha, 0.50, lat_max_cap)
+            elif throttle < 0.35 and brake < 0.15 and slip_max >= 0.45 and med_lat >= max(0.45, cur_g * 0.65):
+                alpha = 0.04 if c_n < 5 else 0.02
+                self.lat_g_bins[idx] = clamp(cur_g * (1.0 - alpha) + med_lat * alpha, lat_floor_i, lat_max_cap)
                 self.lat_g_counts[idx] = c_n + 1
                 changed = True
+            if changed and (is_open_car or is_race_car):
+                for j in range(1, 4):
+                    if self.lat_g_bins[j] < self.lat_g_bins[j - 1]:
+                        self.lat_g_bins[j] = self.lat_g_bins[j - 1]
 
-        # Calibrate braking deceleration bin in straight-line heavy braking
-        if brake > 0.75 and speed > 40.0 and abs(steer_val) < 8.0 * steer_scale and longg_raw < -0.25:
-            obs_decel = clamp(med_long * G_ACCEL, 2.5, 65.0)
+        # Calibrate braking deceleration bin in clean full-pressure straight-line braking (peak-tracking asymmetric EMA)
+        brk_floor_i = (15.0, 20.0, 26.0, 32.0)[idx] if is_open_car else 2.5
+        if brake > 0.80 and speed > 40.0 and abs(steer_val) < 8.0 * steer_scale and longg_raw < -0.45 and slip_max < 1.8:
+            obs_decel = clamp(med_long * G_ACCEL, brk_floor_i, 65.0)
             cur_d = self.brake_decel_bins[idx]
             c_b = self.brake_decel_counts[idx]
-            alpha = 0.14 if c_b < 5 else 0.08
-            new_d = cur_d * (1.0 - alpha) + obs_decel * alpha
-            # Propagate first strong evidence weakly to uncalibrated neighbor bins
-            for j in range(len(self.brake_decel_bins)):
-                if j == idx:
-                    self.brake_decel_bins[j] = new_d
-                elif self.brake_decel_counts[j] == 0 and not self.car_spec:
-                    self.brake_decel_bins[j] = self.brake_decel_bins[j] * 0.96 + obs_decel * 0.04
-            self.brake_decel_counts[idx] = c_b + 1
-            changed = True
+            if obs_decel >= cur_d:
+                alpha = 0.25 if c_b < 5 else 0.16
+                new_d = clamp(cur_d * (1.0 - alpha) + obs_decel * alpha, brk_floor_i, 65.0)
+                upd_brk = True
+            elif obs_decel >= cur_d * 0.72:
+                alpha = 0.04 if c_b < 5 else 0.015
+                new_d = clamp(cur_d * (1.0 - alpha) + obs_decel * alpha, brk_floor_i, 65.0)
+                upd_brk = True
+            else:
+                new_d = cur_d
+                upd_brk = False
+            if upd_brk:
+                # Propagate first strong evidence weakly to uncalibrated neighbor bins
+                for j in range(len(self.brake_decel_bins)):
+                    if j == idx:
+                        self.brake_decel_bins[j] = new_d
+                    elif self.brake_decel_counts[j] == 0 and not self.car_spec:
+                        self.brake_decel_bins[j] = self.brake_decel_bins[j] * 0.96 + obs_decel * 0.04
+                if is_open_car or is_race_car:
+                    for j in range(1, 4):
+                        if self.brake_decel_bins[j] < self.brake_decel_bins[j - 1]:
+                            self.brake_decel_bins[j] = self.brake_decel_bins[j - 1]
+                self.brake_decel_counts[idx] = c_b + 1
+                changed = True
 
         # Calibrate full-throttle acceleration capability
         if throttle > 0.85 and longg_raw > 0.08 and slip_max < 2.0 and abs(steer_val) < 12.0 * steer_scale:
@@ -631,20 +679,31 @@ def solve_lap_profile(model, car_profile: Optional[CarProfile] = None) -> List[f
         else:
             c.solver_speed_kmh = speeds_kmh[c_idx]
 
-        # Walk upstream from min-speed point to find continuous deceleration ramp
+        # Walk upstream from min-speed point across any constant-radius plateau or spline micro-wiggles
+        # to locate the true entry braking crest (peak upstream speed before the preceding straight's accel ramp)
         min_idx = min(window_idx, key=lambda idx: speeds_kmh[idx]) if window_idx else c_idx
         cur_idx = min_idx
-        brake_m = 0.0
+        peak_v = speeds_kmh[min_idx]
+        peak_dist = 0.0
+        cur_dist = 0.0
         max_steps = min(n - 1, int(max(30.0, min(550.0, L * 0.25)) / step_m))
         for _ in range(max_steps):
             prev_idx = (cur_idx - 1) % n if is_closed else (cur_idx - 1)
             if prev_idx < 0:
                 break
-            if speeds_kmh[prev_idx] > speeds_kmh[cur_idx] + 0.08:
-                brake_m += step_m
-                cur_idx = prev_idx
-            else:
+            cur_dist += step_m
+            v_up = speeds_kmh[prev_idx]
+            if v_up > peak_v + 0.08:
+                peak_v = v_up
+                peak_dist = cur_dist
+            elif v_up < peak_v - 4.0:
+                # Crossed over the braking crest back onto the preceding acceleration straight
                 break
+            elif peak_v <= c.solver_speed_kmh + 1.5 and cur_dist > 45.0:
+                # Pure flat-out / accelerating sweeper with no upstream braking ramp
+                break
+            cur_idx = prev_idx
+        brake_m = peak_dist if (peak_v - c.solver_speed_kmh) >= 3.0 else 0.0
         c.solver_brake_dist_m = round(brake_m, 1)
 
     return speeds_kmh
@@ -2487,13 +2546,13 @@ class Instructor:
         abs_act = float(getattr(t, 'abs', getattr(t, 'abs_active', 0.0)) or 0.0)
         if t.speed > 45.0 and getattr(t, 'brake', 0.0) > 0.82 and abs_act < 0.5 and 'lock' not in self.safety_flags and now - self.last_priority > 18:
             if slip_r > self.LOCK_SLIP and slip_r > (slip_f + 0.1):
-                q = self._emit('SAFETY', 'Rear lock! Ease off the brake!', now, True, 'lock', speak=True)
+                q = self._emit('SAFETY', 'Rear lock! Ease brake!', now, True, 'lock', speak=True)
                 if q:
                     self.last_priority = now
                     self.safety_flags.add('lock')
                     return [q]
             elif slip_f > self.LOCK_SLIP or total_slip > self.LOCK_SLIP:
-                q = self._emit('SAFETY', 'Front lock! Release brake slightly.', now, True, 'lock', speak=True)
+                q = self._emit('SAFETY', 'Front lock! Ease brake!', now, True, 'lock', speak=True)
                 if q:
                     self.last_priority = now
                     self.safety_flags.add('lock')
@@ -2630,7 +2689,9 @@ class Instructor:
                 elif t_alert['type'] == 'LOAD_CELL_DUMP' and 'bleed_dump' not in self.cue_flags:
                     candidates.append((76, 'LOAD_CELL', t_alert['cue'], True, f'bleed_{c.number}', True, None, (self.cue_flags, 'bleed_dump')))
                 elif t_alert['type'] == 'COASTING_GAP' and 'coast_gap' not in self.cue_flags:
-                    candidates.append((74, 'COASTING_GAP', t_alert['cue'], True, f'coast_{c.number}', True, None, (self.cue_flags, 'coast_gap')))
+                    v_mps_cg = max(4.0, float(t.speed) / 3.6)
+                    coast_fits = (not real_spline) or (dist >= v_mps_cg * (self._predict_speech_duration(t_alert['cue']) + 0.25))
+                    candidates.append((74, 'COASTING_GAP', t_alert['cue'], True, f'coast_{c.number}', coast_fits, None, (self.cue_flags, 'coast_gap')))
 
         was_clean = self.prior_lap_ratings.get(c.number, {}).get('rating') == 'clean'
         trk_low = getattr(model, 'track', '') or ''
@@ -3008,12 +3069,17 @@ class Instructor:
 
         # Dynamic trail-braking checks (commit suppression flags only if cue actually wins speech slot)
         min_trail_dist = max(12.0, turn_in_dist * 0.55) if real_spline else 6.0
+        v_mps_tb = max(4.0, float(t.speed) / 3.6)
         if cm['brake_start_dist'] is not None and dist <= turn_in_trigger and dist > min_trail_dist and getattr(t, 'brake', 0.0) < 0.03 and t.speed > target + 6.0:
             if 'trail_dump' not in self.cue_flags and now - self.last_emit >= 0.8:
-                candidates.append((60, 'TRAIL_BRAKE', f'Turn {c.number}: trail the brake in, do not dump it.', True, f'traildump{c.number}', self.verbosity != 'concise', None, (self.cue_flags, 'trail_dump')))
+                trail_txt = f'Turn {c.number}: trail the brake in, do not dump it.'
+                trail_speak = (self.verbosity != 'concise') and ((not real_spline) or (dist >= v_mps_tb * (self._predict_speech_duration(trail_txt) + 0.15)))
+                candidates.append((60, 'TRAIL_BRAKE', trail_txt, True, f'traildump{c.number}', trail_speak, None, (self.cue_flags, 'trail_dump')))
         elif getattr(t, 'brake', 0.0) > 0.42 and abs(steer_deg) > 15.0 * steer_scale and dist <= turn_in_dist and dist > 3.0 and t.speed > 48.0:
             if 'bleed_brake' not in self.cue_flags and now - self.last_emit >= 0.8:
-                candidates.append((62, 'TRAIL_BRAKE', 'Bleed off the brake, weight is on the nose.', True, f'bleed{c.number}', True, None, (self.cue_flags, 'bleed_brake')))
+                bleed_txt = 'Bleed brake.' if (real_spline and dist < v_mps_tb * 2.2) else 'Bleed off the brake, weight is on the nose.'
+                bleed_speak = (not real_spline) or (dist >= v_mps_tb * self._predict_speech_duration(bleed_txt))
+                candidates.append((62, 'TRAIL_BRAKE', bleed_txt, True, f'bleed{c.number}', bleed_speak, None, (self.cue_flags, 'bleed_brake')))
 
         if 'apex' not in self.cue_flags and -14.0 <= dist <= 4.0:
             text = f'Apex Turn {c.number}: release the brake and let it run.' if line_error > 3.0 else f'Apex Turn {c.number}: release the brake.'

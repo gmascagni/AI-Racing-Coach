@@ -1292,6 +1292,65 @@ def test_zero_latency_tts_and_coach_mode_execution():
         assert stub.coach.verbosity == 'detailed'
 
 
+def test_open_wheeler_calibration_sweeper_braking_and_midcorner_gates():
+    from coach_engine import CarProfile, solve_lap_profile
+
+    # 1. Open-wheeler CarProfile must NOT collapse lat_g_bins under wheelspin or flip has_abs when abs_modes=0
+    cp = CarProfile('ks_ferrari_sf15t')
+    cp.update_from_car_spec({
+        'car_id': 'ks_ferrari_sf15t',
+        'is_open_wheeler': True,
+        'is_racing_car': True,
+        'abs_modes': 0,
+        'tc_modes': 0,
+        'mass_kg': 702,
+        'gear_count': 8,
+        'steer_lock_deg': 180,
+    })
+    assert cp.has_abs is False
+    for k in range(80):
+        # Power-on wheelspin + stray abs_act=0.10 must NOT collapse grip or enable ABS
+        t_spin = T(
+            ts=float(k) * 0.05, speed=260.0, throttle=0.95, brake=0.0, steer=0.10,
+            gear=6, rpm=12000, latg=1.1, longg=0.4, slip=0.85, tyres=0, progress=0.2,
+            lap=1, lap_ms=1000, last_ms=0, best_ms=0, x=0.0, y=0.0, z=0.0,
+            track='monza', car='ks_ferrari_sf15t',
+        )
+        t_spin.abs = 0.10
+        cp.update_from_telemetry(t_spin)
+    assert cp.has_abs is False, 'abs_modes=0 F1 car wrongly flipped has_abs=True'
+    assert cp.lat_g_bins[3] >= 3.35 and cp.lat_g_bins[3] >= cp.lat_g_bins[2] >= cp.lat_g_bins[1] >= cp.lat_g_bins[0], (
+        f'Open-wheeler aero grip collapsed or inverted: {cp.lat_g_bins}'
+    )
+
+    # Peak braking decel (4.1G) must pull brake_decel_bins[3] up without mild ramp frames collapsing it
+    for k in range(25):
+        t_brk = T(
+            ts=10.0 + k * 0.02, speed=285.0, throttle=0.0, brake=0.98, steer=0.0,
+            gear=6, rpm=11000, latg=0.0, longg=-4.10, slip=0.35, tyres=0, progress=0.12,
+            lap=1, lap_ms=5000, last_ms=0, best_ms=0, x=0.0, y=0.0, z=0.0,
+            track='monza', car='ks_ferrari_sf15t',
+        )
+        cp.update_from_telemetry(t_brk)
+    assert cp.brake_decel_bins[3] >= 38.0, f'Expected F1 high-speed decel >= 38 m/s^2, got {cp.brake_decel_bins}'
+
+    # 2. Monza Parabolica (T12) sweeping-corner solver walk must measure full entry braking ramp (> 60m), not 9m
+    monza_json = os.path.join(ROOT, 'logs', 'track_models', 'monza.json')
+    if os.path.isfile(monza_json):
+        tm_m = TrackModel('monza', '')
+        assert tm_m.load_cache(monza_json)
+        solve_lap_profile(tm_m, cp)
+        c12 = next((c for c in tm_m.corners if c.number == 12), None)
+        c3 = next((c for c in tm_m.corners if c.number == 3), None)
+        assert c12 is not None and c12.solver_brake_dist_m >= 60.0, (
+            f'Parabolica solver_brake_dist_m broke on mid-corner plateau: {getattr(c12, "solver_brake_dist_m", None)}'
+        )
+        assert c3 is not None and c3.solver_brake_dist_m <= 5.0 and c3.solver_speed_kmh >= 250.0, (
+            f'Curva Grande should be flat-out in F1: v={getattr(c3, "solver_speed_kmh", None)} bd={getattr(c3, "solver_brake_dist_m", None)}'
+        )
+
+
+
 
 
 
